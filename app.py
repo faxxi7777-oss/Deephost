@@ -1,4 +1,9 @@
 import os
+import sys
+import signal
+import atexit
+import threading
+import subprocess
 import re
 import math
 import json
@@ -701,6 +706,7 @@ def dashboard(request: Request):
                 <form method="post" action="/bot/{b['id']}/stop" style="display:inline">
                     <button class="btn btn-sm btn-outline">Stop</button>
                 </form>
+                <a class="btn btn-sm btn-outline" href="/bot/{b['id']}/logs">Logs</a>
             </td>
         </tr>
         """
@@ -759,7 +765,7 @@ def hosting_page(request: Request):
     conn.close()
     rows = ""
     for b in bots:
-        rows += f"""<tr><td>{b['id']}</td><td><b>{html.escape(b['name'])}</b><br><span style="font-size:11px;color:#6b7280">{html.escape(b['original_name'] or '')}</span></td><td><span class="badge">{html.escape(b['status'])}</span></td><td><form method="post" action="/bot/{b['id']}/start" style="display:inline"><button class="btn btn-sm btn-purple">Start</button></form> <form method="post" action="/bot/{b['id']}/stop" style="display:inline"><button class="btn btn-sm btn-outline">Stop</button></form></td></tr>"""
+        rows += f"""<tr><td>{b['id']}</td><td><b>{html.escape(b['name'])}</b><br><span style="font-size:11px;color:#6b7280">{html.escape(b['original_name'] or '')}</span></td><td><span class="badge">{html.escape(b['status'])}</span></td><td><form method="post" action="/bot/{b['id']}/start" style="display:inline"><button class="btn btn-sm btn-purple">Start</button></form> <form method="post" action="/bot/{b['id']}/stop" style="display:inline"><button class="btn btn-sm btn-outline">Stop</button></form> <a class="btn btn-sm btn-outline" href="/bot/{b['id']}/logs">Logs</a></td></tr>"""
     if not rows:
         rows = "<tr><td colspan='4' style='color:#6b7280'>No projects uploaded yet.</td></tr>"
     used = len(bots)
@@ -821,6 +827,159 @@ async def upload_bot(request: Request, name: str = Form(...), file: UploadFile =
     return RedirectResponse("/dashboard", status_code=303)
 
 
+# ================= BOT RUNNER =================
+PROCS = {}
+PROC_LOCK = threading.RLock()
+
+
+def bot_dir(bot_id: int) -> str:
+    return os.path.abspath(os.path.join(UPLOAD_DIR, "run", str(bot_id)))
+
+
+def set_bot_status(bot_id: int, status: str):
+    conn = db()
+    conn.execute("UPDATE bots SET status = ? WHERE id = ?", (status, bot_id))
+    conn.commit()
+    conn.close()
+
+
+def read_log(bot_id: int) -> str:
+    try:
+        with open(os.path.join(bot_dir(bot_id), "bot.log"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 8000))
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return "Abhi koi log nahi hai."
+
+
+def stop_process(bot_id: int):
+    with PROC_LOCK:
+        job = PROCS.pop(bot_id, None)
+    if not job or not job.get("proc") or job["proc"].poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(job["proc"].pid, signal.SIGKILL)
+        else:
+            job["proc"].kill()
+        job["proc"].wait(timeout=10)
+    except Exception as e:
+        print(f"stop failed: {e}")
+
+
+def _run_bot(bot_id: int, zip_path: str, job: dict):
+    folder = bot_dir(bot_id)
+    os.makedirs(folder, exist_ok=True)
+    # server ke secrets (FAM_API_KEY waghera) bot ko nahi milte
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TZ", "SYSTEMROOT") if k in os.environ}
+    env["PYTHONUNBUFFERED"] = "1"
+    try:
+        with open(os.path.join(folder, "bot.log"), "w", encoding="utf-8") as log:
+            with zipfile.ZipFile(zip_path) as z:
+                for name in z.namelist():
+                    # purana database overwrite nahi karna
+                    if name.endswith(".db") and os.path.exists(os.path.join(folder, name)):
+                        continue
+                    z.extract(name, folder)
+
+            found = []
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = [d for d in dirs if d not in ("_deps", "__MACOSX")]
+                for f in files:
+                    if f in ("main.py", "bot.py"):
+                        found.append((root.count(os.sep), f != "main.py", root, f))
+            if not found:
+                log.write("ERROR: ZIP me main.py ya bot.py nahi mila.\n")
+                set_bot_status(bot_id, "crashed")
+                return
+            _, _, root, script = min(found)
+
+            def launch(cmd):
+                with PROC_LOCK:
+                    if PROCS.get(bot_id) is not job:  # beech me Stop dabaya gaya
+                        return None
+                    job["proc"] = subprocess.Popen(
+                        cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    return job["proc"]
+
+            if os.path.exists(os.path.join(root, "requirements.txt")):
+                log.write("Installing requirements...\n")
+                log.flush()
+                deps = os.path.join(folder, "_deps")
+                pip = launch([sys.executable, "-m", "pip", "install", "-r", "requirements.txt", "--target", deps, "--upgrade"])
+                if not pip:
+                    return
+                if pip.wait() != 0:
+                    if PROCS.get(bot_id) is job:
+                        set_bot_status(bot_id, "crashed")
+                    return
+                env["PYTHONPATH"] = deps
+
+            log.write(f"Starting {script}...\n")
+            log.flush()
+            proc = launch([sys.executable, script])
+            if not proc:
+                return
+            code = proc.wait()
+            log.write(f"\nBot band ho gaya (exit code {code}).\n")
+            if PROCS.get(bot_id) is job:
+                set_bot_status(bot_id, "crashed")
+    except Exception as e:
+        with open(os.path.join(folder, "bot.log"), "a", encoding="utf-8") as log:
+            log.write(f"ERROR: {e}\n")
+        set_bot_status(bot_id, "crashed")
+
+
+def start_process(bot_id: int, zip_path: str):
+    stop_process(bot_id)  # ek bot ki do copy = Telegram 409 error
+    job = {}
+    with PROC_LOCK:
+        PROCS[bot_id] = job
+    set_bot_status(bot_id, "running")
+    threading.Thread(target=_run_bot, args=(bot_id, zip_path, job), daemon=True).start()
+
+
+def can_run_code(user) -> bool:
+    # customers ka code isolate nahi hota, isliye default sirf admin
+    return bool(is_admin(user)) or os.getenv("ALLOW_USER_BOTS") == "1"
+
+
+@app.on_event("startup")
+def resume_bots():
+    conn = db()
+    rows = conn.execute("SELECT id, filename FROM bots WHERE status = 'running'").fetchall()
+    conn.close()
+    for r in rows:
+        start_process(r["id"], r["filename"])
+
+
+@atexit.register
+def kill_all_bots():
+    for bot_id in list(PROCS):
+        stop_process(bot_id)
+
+
+@app.get("/bot/{bot_id}/logs", response_class=HTMLResponse)
+def bot_logs(request: Request, bot_id: int):
+    user = current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    conn = db()
+    bot = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
+    conn.close()
+    if not bot:
+        raise HTTPException(404, "Bot not found")
+    body = (
+        f"<div class='card'><h2 style='margin-top:0'>Logs: {html.escape(bot['name'])} ({html.escape(bot['status'])})</h2>"
+        f"<pre style='white-space:pre-wrap;word-break:break-all;font-size:12px'>{html.escape(read_log(bot_id))}</pre>"
+        f"<a class='btn btn-purple' href='/bot/{bot_id}/logs'>Refresh</a> <a class='btn btn-outline' href='/dashboard'>Back</a></div>"
+    )
+    return page("Logs", body, user, wide=True)
+
+
 @app.post("/bot/{bot_id}/start")
 def start_bot(request: Request, bot_id: int):
     user = current_user(request)
@@ -834,10 +993,11 @@ def start_bot(request: Request, bot_id: int):
     if not bot:
         conn.close()
         raise HTTPException(404, "Bot not found")
-    conn.execute("UPDATE bots SET status = ? WHERE id = ?", ("running", bot_id))
-    conn.commit()
     conn.close()
-    return RedirectResponse("/dashboard", status_code=303)
+    if not can_run_code(user):
+        return page("Not available", "<div class='card err'>Bot run karna abhi band hai. Admin se contact karo.</div>", user)
+    start_process(bot_id, bot["filename"])
+    return RedirectResponse(f"/bot/{bot_id}/logs", status_code=303)
 
 
 @app.post("/bot/{bot_id}/stop")
@@ -850,6 +1010,7 @@ def stop_bot(request: Request, bot_id: int):
     if not bot:
         conn.close()
         raise HTTPException(404, "Bot not found")
+    stop_process(bot_id)
     conn.execute("UPDATE bots SET status = ? WHERE id = ?", ("stopped", bot_id))
     conn.commit()
     conn.close()
@@ -1372,6 +1533,8 @@ def admin_user_delete(request: Request, user_id: int):
         return page("Error", "<div class='card err'>Cannot delete yourself.</div>", user, wide=True)
     conn = db()
     conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    for row in conn.execute("SELECT id FROM bots WHERE user_id = ?", (user_id,)).fetchall():
+        stop_process(row["id"])
     conn.execute("DELETE FROM bots WHERE user_id = ?", (user_id,))
     conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     conn.commit()
@@ -1502,6 +1665,7 @@ def admin_file_delete(request: Request, bot_id: int):
                 os.remove(b["filename"])
         except Exception:
             pass
+        stop_process(bot_id)
         conn.execute("DELETE FROM bots WHERE id = ?", (bot_id,))
         conn.commit()
     conn.close()
